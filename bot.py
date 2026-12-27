@@ -1,4 +1,4 @@
-"""LUCIANO • PULSE. Четыре поста каждые два часа по Алматы."""
+"""LUCIANO. Четыре поста каждые два часа по Алматы."""
 
 import asyncio
 import base64
@@ -23,7 +23,7 @@ import aiohttp
 from aiohttp import web
 
 log = logging.getLogger(__name__)
-BRAND = "LUCIANO  ·  PULSE"
+BRAND = "LUCIANO"
 EDITION = "luciano"
 COVER_PATH = Path(__file__).with_name("LUCIANO_Bot_640x360.png")
 OWNER_COMMANDS = (
@@ -93,7 +93,7 @@ class DB:
         ):
             raise RuntimeError("Проверь ID бота и ADMIN_ID.")
         self.pg = url.startswith(("postgres://", "postgresql://"))
-        self.schema = f"luciano_pulse_{bot_id}"
+        self.schema = f"luciano_{bot_id}"
         if self.pg:
             import psycopg
             from psycopg.rows import dict_row
@@ -113,52 +113,104 @@ class DB:
         else:
             raise RuntimeError("Укажи DATABASE_URL сервиса PostgreSQL.")
         try:
-            if self.pg:
-                from psycopg import sql
-
-                if not self.one("SELECT pg_try_advisory_lock(?) AS ok", bot_id)["ok"]:
-                    raise BusyDB()
-                # Один бот — одна схема. Таблицы PULSE 2.3 в public не участвуют в поиске.
-                schema = sql.Identifier(self.schema)
-                with self.tx():
-                    self.conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
-                    self.conn.execute(sql.SQL("SET search_path TO {}").format(schema))
-                    if self.one("SELECT current_schema() AS name")["name"] != self.schema:
-                        raise RuntimeError("Нет доступа к схеме LUCIANO. Проверь права PostgreSQL.")
+            if self.pg and not self.one("SELECT pg_try_advisory_lock(?) AS ok", bot_id)["ok"]:
+                raise BusyDB()
             self.initialize(bot_id, owner)
         except Exception:
             self.conn.close()
             raise
 
+    def prepare_storage(self, bot_id, owner):
+        """Обновляем имена в транзакции и только для базы этого бота и владельца."""
+        tables = {"settings", "posts", "rooms", "runs", "jobs", "monitor"}
+        if self.pg:
+            rows = self.all(
+                """SELECT schemaname AS ns, tablename AS name FROM pg_catalog.pg_tables
+                   WHERE schemaname ~ ?""", f"^luciano_([a-z]+_)?{bot_id}$"
+            )
+        else:
+            rows = self.all("SELECT name FROM sqlite_master WHERE type='table'")
+
+        # В прежней версии метка схемы совпадала с префиксом всех шести таблиц.
+        groups = {}
+        for row in rows:
+            tag, _, kind = row["name"].partition("_")
+            if kind not in tables or not re.fullmatch(r"[a-z]{1,24}", tag):
+                continue
+            ns = self.schema if tag == EDITION else f"luciano_{tag}_{bot_id}"
+            if not self.pg or row["ns"] == ns:
+                groups.setdefault(tag, set()).add(kind)
+
+        old = None
+        if groups.keys() - {EDITION}:
+            if len(groups) != 1:
+                raise RuntimeError("Найдено несколько наборов таблиц LUCIANO. Проверь DATABASE_URL.")
+            old, found = next(iter(groups.items()))
+            if found != tables:
+                raise RuntimeError("Не хватает таблиц прежней версии LUCIANO. Проверь резервную копию базы.")
+            old_schema = f"luciano_{old}_{bot_id}"
+            source = f'"{old_schema}".' if self.pg else ""
+            info = self.one(f'SELECT bot, owner_id FROM {source}"{old}_settings" WHERE id=1')
+            if not info or (info["bot"], info["owner_id"]) != (bot_id, owner):
+                raise RuntimeError("Проверь ID бота и ADMIN_ID. Прежняя база LUCIANO не изменена.")
+
+        if self.pg:
+            from psycopg import sql
+
+            schema = sql.Identifier(self.schema)
+            if old:
+                self.conn.execute(
+                    sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(sql.Identifier(old_schema), schema)
+                )
+            else:
+                self.conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+            self.conn.execute(sql.SQL("SET search_path TO {}").format(schema))
+            if self.one("SELECT current_schema() AS name")["name"] != self.schema:
+                raise RuntimeError("Нет доступа к схеме LUCIANO. Проверь права PostgreSQL.")
+
+        if old:
+            for kind in sorted(tables):
+                self.q(f'ALTER TABLE "{old}_{kind}" RENAME TO "luciano_{kind}"')
+            indexes = ["wait", "directory", "reports"]
+            if self.pg:
+                indexes.extend(f"{kind}_pkey" for kind in sorted(tables))
+                for name in indexes:
+                    self.q(f'ALTER INDEX IF EXISTS "{old}_{name}" RENAME TO "luciano_{name}"')
+            else:
+                # SQLite не умеет переименовывать индексы. Их создаст initialize ниже.
+                for name in indexes:
+                    self.q(f'DROP INDEX IF EXISTS "{old}_{name}"')
+
     def initialize(self, bot_id, owner):
         with self.tx():
+            self.prepare_storage(bot_id, owner)
             for sql in [
-                """CREATE TABLE IF NOT EXISTS pulse_settings(
+                """CREATE TABLE IF NOT EXISTS luciano_settings(
                     id INT PRIMARY KEY, bot BIGINT, owner_id BIGINT, due BIGINT, cursor_id BIGINT)""",
-                "CREATE TABLE IF NOT EXISTS pulse_posts(n INT PRIMARY KEY, body TEXT NOT NULL)",
-                """CREATE TABLE IF NOT EXISTS pulse_rooms(
+                "CREATE TABLE IF NOT EXISTS luciano_posts(n INT PRIMARY KEY, body TEXT NOT NULL)",
+                """CREATE TABLE IF NOT EXISTS luciano_rooms(
                     cid BIGINT PRIMARY KEY, title TEXT, consent INT, selected INT)""",
-                """CREATE TABLE IF NOT EXISTS pulse_runs(
+                """CREATE TABLE IF NOT EXISTS luciano_runs(
                     slot BIGINT PRIMARY KEY, batch TEXT, note TEXT, reported INT DEFAULT 0)""",
-                """CREATE TABLE IF NOT EXISTS pulse_jobs(
+                """CREATE TABLE IF NOT EXISTS luciano_jobs(
                     slot BIGINT, cid BIGINT, n INT, state TEXT, mid BIGINT, detail TEXT,
                     ready BIGINT, PRIMARY KEY(slot,cid,n))""",
-                "CREATE INDEX IF NOT EXISTS pulse_wait ON pulse_jobs(state,slot,cid,n)",
-                "CREATE INDEX IF NOT EXISTS pulse_directory ON pulse_rooms(consent,title,cid)",
-                "CREATE INDEX IF NOT EXISTS pulse_reports ON pulse_runs(reported,slot)",
+                "CREATE INDEX IF NOT EXISTS luciano_wait ON luciano_jobs(state,slot,cid,n)",
+                "CREATE INDEX IF NOT EXISTS luciano_directory ON luciano_rooms(consent,title,cid)",
+                "CREATE INDEX IF NOT EXISTS luciano_reports ON luciano_runs(reported,slot)",
             ]:
                 self.q(sql)
-            self.q("""CREATE TABLE IF NOT EXISTS pulse_monitor(
+            self.q("""CREATE TABLE IF NOT EXISTS luciano_monitor(
                  id INT PRIMARY KEY, auto_copy INT DEFAULT 0, saved BIGINT DEFAULT 0, issue TEXT DEFAULT '')""")
-            self.q("INSERT INTO pulse_monitor(id) VALUES(1) ON CONFLICT DO NOTHING")
-            self.q("INSERT INTO pulse_settings VALUES(1,?,?,0,0) ON CONFLICT DO NOTHING", bot_id, owner)
+            self.q("INSERT INTO luciano_monitor(id) VALUES(1) ON CONFLICT DO NOTHING")
+            self.q("INSERT INTO luciano_settings VALUES(1,?,?,0,0) ON CONFLICT DO NOTHING", bot_id, owner)
             info = self.settings()
             if (info["bot"], info["owner_id"]) != (bot_id, owner):
                 raise RuntimeError(
                     "ID бота или ADMIN_ID отличается от сохранённого. Проверь переменные LUCIANO. Данные не изменены."
                 )
             self.q(
-                "UPDATE pulse_jobs SET state='unknown',detail='Перезапуск при отправке' WHERE state='sending'"
+                "UPDATE luciano_jobs SET state='unknown',detail='Перезапуск при отправке' WHERE state='sending'"
             )
 
     def q(self, sql, *args):
@@ -182,30 +234,30 @@ class DB:
                 yield
 
     def settings(self):
-        return self.one("SELECT * FROM pulse_settings WHERE id=1")
+        return self.one("SELECT * FROM luciano_settings WHERE id=1")
 
     def posts(self):
         return {
-            str(r["n"]): json.loads(r["body"]) for r in self.all("SELECT * FROM pulse_posts ORDER BY n")
+            str(r["n"]): json.loads(r["body"]) for r in self.all("SELECT * FROM luciano_posts ORDER BY n")
         }
 
     def save(self, n, post):
         assert n in range(1, 5)
         self.q(
-            """INSERT INTO pulse_posts VALUES(?,?) ON CONFLICT(n)
+            """INSERT INTO luciano_posts VALUES(?,?) ON CONFLICT(n)
                   DO UPDATE SET body=excluded.body""",
             n,
             dump(post),
         )
 
     def rooms(self):
-        return self.all("SELECT * FROM pulse_rooms ORDER BY selected DESC,title,cid")
+        return self.all("SELECT * FROM luciano_rooms ORDER BY selected DESC,title,cid")
 
     def active(self):
-        return self.all("SELECT * FROM pulse_rooms WHERE consent=1 AND selected=1 ORDER BY title,cid")
+        return self.all("SELECT * FROM luciano_rooms WHERE consent=1 AND selected=1 ORDER BY title,cid")
 
     def active_count(self):
-        return self.one("SELECT COUNT(*) AS n FROM pulse_rooms WHERE consent=1 AND selected=1")["n"]
+        return self.one("SELECT COUNT(*) AS n FROM luciano_rooms WHERE consent=1 AND selected=1")["n"]
 
     def directory(self, requested=0, search="", selected=False, size=ROOM_PAGE):
         # При выборе чат не должен перескакивать на другую страницу.
@@ -218,12 +270,12 @@ class DB:
             where += " AND (lower(title) LIKE ? ESCAPE '!' OR CAST(cid AS TEXT) LIKE ? ESCAPE '!')"
             args = ("%" + pattern + "%",) * 2
         totals = self.one(
-            "SELECT COUNT(*) AS total,COALESCE(SUM(selected),0) AS chosen FROM pulse_rooms" + where, *args
+            "SELECT COUNT(*) AS total,COALESCE(SUM(selected),0) AS chosen FROM luciano_rooms" + where, *args
         )
         total = totals["total"]
         page, pages = page_bounds(total, requested, size)
         rows = self.all(
-            "SELECT cid,title,selected FROM pulse_rooms" + where + " ORDER BY title,cid LIMIT ? OFFSET ?",
+            "SELECT cid,title,selected FROM luciano_rooms" + where + " ORDER BY title,cid LIMIT ? OFFSET ?",
             *args,
             size,
             page * size,
@@ -231,23 +283,23 @@ class DB:
         return rows, total, totals["chosen"], page, pages
 
     def room(self, cid):
-        return self.one("SELECT * FROM pulse_rooms WHERE cid=?", cid)
+        return self.one("SELECT * FROM luciano_rooms WHERE cid=?", cid)
 
     def consent(self, cid, title, value):
         with self.tx():
             if value:
                 self.q(
-                    """INSERT INTO pulse_rooms VALUES(?,?,1,0) ON CONFLICT(cid)
+                    """INSERT INTO luciano_rooms VALUES(?,?,1,0) ON CONFLICT(cid)
                           DO UPDATE SET consent=1,title=excluded.title""",
                     cid,
                     title[:60],
                 )
             else:
-                self.q("UPDATE pulse_rooms SET consent=0,selected=0 WHERE cid=?", cid)
+                self.q("UPDATE luciano_rooms SET consent=0,selected=0 WHERE cid=?", cid)
                 self.cancel(cid)
 
     def cancel(self, cid=None):
-        sql = "UPDATE pulse_jobs SET state='skip',detail='Отключено' WHERE state='wait'"
+        sql = "UPDATE luciano_jobs SET state='skip',detail='Отключено' WHERE state='wait'"
         if cid is None:
             self.q(sql)
         else:
@@ -255,19 +307,19 @@ class DB:
 
     def select(self, cid, enabled):
         with self.tx():
-            self.q("UPDATE pulse_rooms SET selected=? WHERE cid=? AND consent=1", int(enabled), cid)
+            self.q("UPDATE luciano_rooms SET selected=? WHERE cid=? AND consent=1", int(enabled), cid)
             if not enabled:
                 self.cancel(cid)
 
     def start(self, t):
         if self.settings()["due"] or len(self.posts()) != 4 or not self.active_count():
             return False
-        self.q("UPDATE pulse_settings SET due=? WHERE id=1", next_slot(t))
+        self.q("UPDATE luciano_settings SET due=? WHERE id=1", next_slot(t))
         return True
 
     def pause(self):
         with self.tx():
-            self.q("UPDATE pulse_settings SET due=0 WHERE id=1")
+            self.q("UPDATE luciano_settings SET due=0 WHERE id=1")
             self.cancel()
 
     def tick(self, t):
@@ -280,7 +332,7 @@ class DB:
                 current = next_slot(t) - PERIOD
                 if due < current:
                     self.q(
-                        "INSERT INTO pulse_runs(slot,batch,note) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                        "INSERT INTO luciano_runs(slot,batch,note) VALUES(?,?,?) ON CONFLICT DO NOTHING",
                         due,
                         "{}",
                         f"Простой. Пропущено циклов до {stamp(current)} · {(current - due) // PERIOD}",
@@ -295,26 +347,26 @@ class DB:
                     else ""
                 )
                 created = self.q(
-                    "INSERT INTO pulse_runs(slot,batch,note) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                    "INSERT INTO luciano_runs(slot,batch,note) VALUES(?,?,?) ON CONFLICT DO NOTHING",
                     current,
                     dump(batch),
                     note,
                 )
                 if created.rowcount and not note:
                     self.q(
-                        """INSERT INTO pulse_jobs(slot,cid,n,state,mid,detail,ready)
+                        """INSERT INTO luciano_jobs(slot,cid,n,state,mid,detail,ready)
                               SELECT ?,r.cid,s.n,'wait',NULL,'',?
-                              FROM pulse_rooms r CROSS JOIN
+                              FROM luciano_rooms r CROSS JOIN
                               (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) s
                               WHERE r.consent=1 AND r.selected=1""",
                         current,
                         current,
                     )
-                self.q("UPDATE pulse_settings SET due=? WHERE id=1", next_slot(t))
-                self.q("DELETE FROM pulse_jobs WHERE slot<?", t - 90 * 86400)
-                self.q("DELETE FROM pulse_runs WHERE slot<?", t - 90 * 86400)
+                self.q("UPDATE luciano_settings SET due=? WHERE id=1", next_slot(t))
+                self.q("DELETE FROM luciano_jobs WHERE slot<?", t - 90 * 86400)
+                self.q("DELETE FROM luciano_runs WHERE slot<?", t - 90 * 86400)
         self.q(
-            "UPDATE pulse_jobs SET state='skip',detail='Время истекло' WHERE state='wait' AND slot<=?",
+            "UPDATE luciano_jobs SET state='skip',detail='Время истекло' WHERE state='wait' AND slot<=?",
             t - GRACE,
         )
 
@@ -322,16 +374,16 @@ class DB:
         return self.report_page(slot, 0)[0]
 
     def report_page(self, slot, requested):
-        run = self.one("SELECT note FROM pulse_runs WHERE slot=?", slot)
+        run = self.one("SELECT note FROM luciano_runs WHERE slot=?", slot)
         if not run:
             return "Отчёт удалён по сроку хранения.", 0, 1
-        total = self.one("SELECT COUNT(DISTINCT cid) AS n FROM pulse_jobs WHERE slot=?", slot)["n"]
+        total = self.one("SELECT COUNT(DISTINCT cid) AS n FROM luciano_jobs WHERE slot=?", slot)["n"]
         page, pages = page_bounds(total, requested, REPORT_PAGE)
         jobs = self.all(
-            """SELECT j.cid,j.state,j.detail,r.title FROM pulse_jobs j
-                         LEFT JOIN pulse_rooms r ON r.cid=j.cid
+            """SELECT j.cid,j.state,j.detail,r.title FROM luciano_jobs j
+                         LEFT JOIN luciano_rooms r ON r.cid=j.cid
                          WHERE j.slot=? AND j.cid IN (
-                             SELECT DISTINCT cid FROM pulse_jobs WHERE slot=? ORDER BY cid LIMIT ? OFFSET ?)
+                             SELECT DISTINCT cid FROM luciano_jobs WHERE slot=? ORDER BY cid LIMIT ? OFFSET ?)
                          ORDER BY j.cid,j.n""",
             slot,
             slot,
@@ -342,7 +394,7 @@ class DB:
             {
                 r["state"]: r["n"]
                 for r in self.all(
-                    "SELECT state,COUNT(*) AS n FROM pulse_jobs WHERE slot=? GROUP BY state", slot
+                    "SELECT state,COUNT(*) AS n FROM luciano_jobs WHERE slot=? GROUP BY state", slot
                 )
             }
         )
@@ -648,7 +700,16 @@ def button(text, key):
     return item
 
 
-def vault():
+def backup_label(filename):
+    """Для прежних копий метка формата совпадает с расширением исходного файла."""
+    name = (filename or "").lower()
+    if name.endswith(f".{EDITION}"):
+        return EDITION
+    match = re.fullmatch(r"luciano-([a-z]{1,24})-[0-9]{8}-[0-9]{4}(?: ?\([0-9]+\))?\.\1", name)
+    return match[1] if match else None
+
+
+def vault(label=EDITION):
     try:
         from cryptography.fernet import Fernet
     except ImportError:
@@ -656,7 +717,7 @@ def vault():
     key = os.getenv("BACKUP_KEY", "").strip() or os.getenv("BOT_TOKEN", "").strip()
     if len(key) < 32:
         return None
-    digest = hmac.digest(key.encode(), b"pulse.backup.v1", "sha256")
+    digest = hmac.digest(key.encode(), f"{label}.backup.v1".encode(), "sha256")
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
@@ -664,7 +725,7 @@ def archive(db):
     with db.tx():
         info = {"version": 1, "edition": EDITION, "created": now(), "settings": db.settings()}
         for tbl in ("posts", "rooms", "runs", "jobs", "monitor"):
-            info[tbl] = db.all("SELECT * FROM pulse_" + tbl)
+            info[tbl] = db.all("SELECT * FROM luciano_" + tbl)
     return info
 
 
@@ -678,11 +739,11 @@ def encode_copy(info):
     return blob
 
 
-def read_copy(blob, bot_id, owner):
+def read_copy(blob, bot_id, owner, label=EDITION):
     from cryptography.fernet import InvalidToken
 
     try:
-        packed = vault().decrypt(blob)
+        packed = vault(label).decrypt(blob)
         with gzip.GzipFile(fileobj=io.BytesIO(packed)) as f:
             raw = f.read(64000001)
         if len(raw) > 64000000:
@@ -744,22 +805,22 @@ def restore_empty(db, data):
             db.settings()["due"]
             or db.posts()
             or db.rooms()
-            or db.one("SELECT slot FROM pulse_runs LIMIT 1")
-            or db.one("SELECT slot FROM pulse_jobs LIMIT 1")
+            or db.one("SELECT slot FROM luciano_runs LIMIT 1")
+            or db.one("SELECT slot FROM luciano_jobs LIMIT 1")
         ):
             raise ValueError("Полное восстановление возможно только в пустой базе на паузе.")
         for r in data["posts"]:
             db.save(r["n"], json.loads(r["body"]))
         for r in data["rooms"]:
-            db.q("INSERT INTO pulse_rooms VALUES(?,?,0,0)", r["cid"], r["title"])
+            db.q("INSERT INTO luciano_rooms VALUES(?,?,0,0)", r["cid"], r["title"])
         for r in data["runs"]:
-            db.q("INSERT INTO pulse_runs VALUES(?,?,?,1)", r["slot"], r["batch"], r["note"])
+            db.q("INSERT INTO luciano_runs VALUES(?,?,?,1)", r["slot"], r["batch"], r["note"])
         records = []
         for r in data["jobs"]:
             status = {"wait": "skip", "sending": "unknown"}.get(r["state"], r["state"])
             records.append((r["slot"], r["cid"], r["n"], status, r["mid"], r["detail"], r["ready"]))
         if records:
-            sql = "INSERT INTO pulse_jobs VALUES(?,?,?,?,?,?,?)"
+            sql = "INSERT INTO luciano_jobs VALUES(?,?,?,?,?,?,?)"
             with closing(db.conn.cursor()) as cursor:
                 cursor.executemany(sql.replace("?", "%s") if db.pg else sql, records)
 
@@ -837,7 +898,7 @@ class Bot:
 
     def summary(self, period=86400):
         rows = self.db.all(
-            "SELECT state,COUNT(*) AS total FROM pulse_jobs WHERE slot>? GROUP BY state", now() - period
+            "SELECT state,COUNT(*) AS total FROM luciano_jobs WHERE slot>? GROUP BY state", now() - period
         )
         return Counter({r["state"]: r["total"] for r in rows})
 
@@ -879,7 +940,7 @@ class Bot:
 
     async def diagnostics(self, check=False, group_page=None):
         t = time.monotonic()
-        monitor = self.db.one("SELECT * FROM pulse_monitor WHERE id=1")
+        monitor = self.db.one("SELECT * FROM luciano_monitor WHERE id=1")
         lines = [
             BRAND + "   /   Проверка",
             f"@{self.me['username']}  ·  ID {self.me['id']}",
@@ -900,7 +961,7 @@ class Bot:
                 f"Пропуски   {m['skip']}     Без ответа   {m['unknown']}",
             ]
         )
-        last = self.db.one("SELECT slot,note FROM pulse_runs ORDER BY slot DESC LIMIT 1")
+        last = self.db.one("SELECT slot,note FROM luciano_runs ORDER BY slot DESC LIMIT 1")
         if last:
             lines.append("Последний цикл   ·   " + stamp(last["slot"]))
             if last["note"]:
@@ -969,9 +1030,9 @@ class Bot:
                 + "\nКопия от "
                 + stamp(info["created"])
                 + " по Алматы. Сохрани файл и ключ отдельно.",
-                filename=f"LUCIANO-Pulse-{when}.pulse",
+                filename=f"{BRAND}-{when}.{EDITION}",
             )
-            self.db.q("UPDATE pulse_monitor SET saved=?,issue='' WHERE id=1", now())
+            self.db.q("UPDATE luciano_monitor SET saved=?,issue='' WHERE id=1", now())
         finally:
             self.copying = False
 
@@ -982,7 +1043,7 @@ class Bot:
             if time.monotonic() - self.heartbeat > 45 or time.monotonic() - self.polled > 180:
                 log.warning("Нет ответа от планировщика или Telegram. Перезапуск.")
                 raise Failure(0)
-            status = self.db.one("SELECT * FROM pulse_monitor WHERE id=1")
+            status = self.db.one("SELECT * FROM luciano_monitor WHERE id=1")
             t = now()
             today = (t + 18000) // 86400 * 86400 - 18000
             target = today + 3 * 3600 + 15 * 60
@@ -1000,7 +1061,7 @@ class Bot:
                 except (ValueError, Failure) as e:
                     retry = t + 1800
                     self.db.q(
-                        "UPDATE pulse_monitor SET issue=? WHERE id=1",
+                        "UPDATE luciano_monitor SET issue=? WHERE id=1",
                         "Не доставлена. Повтор через 30 минут.",
                     )
                     log.warning("Недоступна автокопия (%s)", type(e).__name__)
@@ -1010,15 +1071,16 @@ class Bot:
 
     async def receive_copy(self, msg):
         doc = msg.get("document", {})
+        label = backup_label(doc.get("file_name"))
         if (
-            not doc.get("file_name", "").lower().endswith(".pulse")
+            not label
             or not 0 < doc.get("file_size", 0) <= 15000000
-            or vault() is None
+            or vault(label) is None
         ):
-            return await self.tell("Нужен файл .pulse до 15 МБ и действующий ключ. Отмена — /cancel.")
+            return await self.tell("Пришли копию LUCIANO до 15 МБ с исходным именем. Проверь ключ. Отмена — /cancel.")
         try:
             blob = await self.api.download(doc["file_id"])
-            data = await asyncio.to_thread(read_copy, blob, self.me["id"], self.owner)
+            data = await asyncio.to_thread(read_copy, blob, self.me["id"], self.owner, label)
         except (Failure, ValueError) as e:
             return await self.tell(str(e) if isinstance(e, ValueError) else "Не удалось загрузить копию.")
         nonce = secrets.token_hex(6)
@@ -1103,13 +1165,13 @@ class Bot:
             with self.db.tx():
                 if allowed:
                     self.db.q(
-                        "UPDATE pulse_rooms SET title=?,selected=1 WHERE cid=? AND consent=1",
+                        "UPDATE luciano_rooms SET title=?,selected=1 WHERE cid=? AND consent=1",
                         title[:60],
                         cid,
                     )
                 else:
                     self.db.q(
-                        """INSERT INTO pulse_rooms VALUES(?,?,1,1) ON CONFLICT(cid)
+                        """INSERT INTO luciano_rooms VALUES(?,?,1,1) ON CONFLICT(cid)
                                  DO UPDATE SET consent=1,selected=1,title=excluded.title""",
                         cid,
                         title[:60],
@@ -1504,7 +1566,7 @@ class Bot:
                     [BACK],
                 )
             if key.startswith("auto:"):
-                db.q("UPDATE pulse_monitor SET auto_copy=? WHERE id=1", int(key == "auto:on"))
+                db.q("UPDATE luciano_monitor SET auto_copy=? WHERE id=1", int(key == "auto:on"))
             if key == "makecopy":
                 try:
                     await self.backup()
@@ -1512,7 +1574,7 @@ class Bot:
                     return await self.tell(
                         str(e) if isinstance(e, ValueError) else "Файл не доставлен. Повтори позже.", [BACK]
                     )
-            status = db.one("SELECT * FROM pulse_monitor WHERE id=1")
+            status = db.one("SELECT * FROM luciano_monitor WHERE id=1")
             auto = status["auto_copy"]
             keytype = "BACKUP_KEY" if os.getenv("BACKUP_KEY", "").strip() else "токен бота"
             text = (
@@ -1539,14 +1601,14 @@ class Bot:
                 db.settings()["due"]
                 or db.posts()
                 or db.rooms()
-                or db.one("SELECT slot FROM pulse_runs LIMIT 1")
+                or db.one("SELECT slot FROM luciano_runs LIMIT 1")
             ):
                 return await self.tell(
                     "Восстановление доступно только в пустую базу на паузе. Текущие данные защищены.",
                     [BACK],
                 )
             self.form = ("restore",)
-            text = "Пришли зашифрованный файл .pulse. После проверки потребуется подтверждение."
+            text = "Пришли файл .luciano или прежнюю копию с исходным именем. После проверки потребуется подтверждение."
         elif key.startswith("apply:"):
             if now() > old[1]:
                 return await self.tell("Подтверждение истекло. Открой /restore.", [BACK])
@@ -1668,7 +1730,7 @@ class Bot:
                 self.clock = (mid or sent["message_id"], now() + 300)
             return
         elif key == "reports":
-            runs = db.all("SELECT slot FROM pulse_runs ORDER BY slot DESC LIMIT 10")
+            runs = db.all("SELECT slot FROM luciano_runs ORDER BY slot DESC LIMIT 10")
             text = BRAND + ("   /   Последние 10 циклов" if runs else "\nПока нет публикаций.")
             rows = [[button(stamp(r["slot"]), f"run:{r['slot']}")] for r in runs] + [BACK]
         elif key.startswith("run:"):
@@ -1708,10 +1770,10 @@ class Bot:
 
     async def deliver(self, slot, cid):
         db = self.db
-        posts = json.loads(db.one("SELECT batch FROM pulse_runs WHERE slot=?", slot)["batch"])
+        posts = json.loads(db.one("SELECT batch FROM luciano_runs WHERE slot=?", slot)["batch"])
         while True:
             job = db.one(
-                "SELECT * FROM pulse_jobs WHERE slot=? AND cid=? AND state='wait' ORDER BY n LIMIT 1",
+                "SELECT * FROM luciano_jobs WHERE slot=? AND cid=? AND state='wait' ORDER BY n LIMIT 1",
                 slot,
                 cid,
             )
@@ -1723,10 +1785,10 @@ class Bot:
                 continue
             n = job["n"]
             changed = db.q(
-                """UPDATE pulse_jobs SET state='sending',detail=''
+                """UPDATE luciano_jobs SET state='sending',detail=''
                 WHERE slot=? AND cid=? AND n=? AND state='wait'
-                AND EXISTS(SELECT 1 FROM pulse_rooms WHERE cid=? AND selected=1 AND consent=1)
-                AND EXISTS(SELECT 1 FROM pulse_settings WHERE due>0)""",
+                AND EXISTS(SELECT 1 FROM luciano_rooms WHERE cid=? AND selected=1 AND consent=1)
+                AND EXISTS(SELECT 1 FROM luciano_settings WHERE due>0)""",
                 slot,
                 cid,
                 n,
@@ -1766,7 +1828,7 @@ class Bot:
                 if state == "wait" and (not r["selected"] or not r["consent"] or not db.settings()["due"]):
                     state, detail = "skip", "Отключено"
                 db.q(
-                    """UPDATE pulse_jobs SET state=?,mid=?,detail=?,ready=?
+                    """UPDATE luciano_jobs SET state=?,mid=?,detail=?,ready=?
                         WHERE slot=? AND cid=? AND n=?""",
                     state,
                     mid,
@@ -1777,7 +1839,7 @@ class Bot:
                     n,
                 )
                 if revoked:
-                    db.q("UPDATE pulse_rooms SET consent=0,selected=0 WHERE cid=?", cid)
+                    db.q("UPDATE luciano_rooms SET consent=0,selected=0 WHERE cid=?", cid)
                     db.cancel(cid)
             if revoked:
                 return
@@ -1796,7 +1858,7 @@ class Bot:
                 if len(work) < WORKERS:
                     # LIMIT управляет числом параллельных задач, все остальные остаются в БД.
                     for r in self.db.all(
-                        """SELECT DISTINCT slot,cid FROM pulse_jobs WHERE state='wait'
+                        """SELECT DISTINCT slot,cid FROM luciano_jobs WHERE state='wait'
                                             ORDER BY slot,cid LIMIT ?""",
                         WORKERS,
                     ):
@@ -1814,14 +1876,14 @@ class Bot:
 
     async def reports(self):
         while True:
-            item = self.db.one("""SELECT slot FROM pulse_runs r WHERE reported=0 AND NOT EXISTS(
-                SELECT 1 FROM pulse_jobs j WHERE j.slot=r.slot AND j.state IN ('wait','sending'))
+            item = self.db.one("""SELECT slot FROM luciano_runs r WHERE reported=0 AND NOT EXISTS(
+                SELECT 1 FROM luciano_jobs j WHERE j.slot=r.slot AND j.state IN ('wait','sending'))
                 ORDER BY slot LIMIT 1""")
             if item:
                 slot = item["slot"]
                 try:
                     await self.tell(*self.report_card(slot))
-                    self.db.q("UPDATE pulse_runs SET reported=1 WHERE slot=?", slot)
+                    self.db.q("UPDATE luciano_runs SET reported=1 WHERE slot=?", slot)
                 except Failure as e:
                     log.warning("Отчёт не доставлен, код %s", e.code)
                     await asyncio.sleep(max(30, e.retry))
@@ -1867,7 +1929,7 @@ class Bot:
                     except (ValueError, KeyError, TypeError, IndexError) as e:
                         log.warning("Неизвестное обновление %s", type(e).__name__)
                     offset = u["update_id"] + 1
-                    self.db.q("UPDATE pulse_settings SET cursor_id=? WHERE id=1", offset)
+                    self.db.q("UPDATE luciano_settings SET cursor_id=? WHERE id=1", offset)
                     self.polled = time.monotonic()
                 if not started.is_set() and len(updates) < 100:
                     started.set()
@@ -1952,7 +2014,7 @@ async def main():
             async def after_updates():
                 await started.wait()
                 log.info(
-                    "LUCIANO PULSE запущен. Бот @%s, ID %s. Расписание %s. Время Алматы.",
+                    "LUCIANO запущен. Бот @%s, ID %s. Расписание %s. Время Алматы.",
                     me["username"],
                     me["id"],
                     "включено" if db.settings()["due"] else "на паузе",
