@@ -50,6 +50,12 @@ ROOM_PAGE = 6
 CHECK_PAGE = 8
 REPORT_PAGE = 6
 GROUP_ID = re.compile(r"-[1-9][0-9]{0,15}")
+ID_TRANSLATION = str.maketrans(
+    {
+        **dict.fromkeys("−‐‑‒–—﹣－", "-"),
+        **dict.fromkeys("\u200b\u200e\u200f\u2060\ufeff\u202a\u202b\u202c\u2066\u2067\u2068\u2069"),
+    }
+)
 ADMIN_ROLES = ("creator", "administrator")
 POST_RIGHTS = {
     "sendMessage": ("can_send_messages", "текст"),
@@ -59,6 +65,15 @@ POST_RIGHTS = {
 }
 # Одновременно обслуживаем ограниченное число групп. Остальные ждут в БД.
 WORKERS = 20
+
+
+def group_ids(text):
+    """Один ID или список из личного чата. Не извлекаем номера из произвольного текста."""
+    parts = re.split(r"[\s,;]+", text.translate(ID_TRANSLATION).strip())
+    unique = list(dict.fromkeys(x for x in parts if x))
+    if not all(GROUP_ID.fullmatch(x) and -int(x) < 2**52 for x in unique):
+        return []
+    return [int(x) for x in unique]
 
 
 def page_bounds(total, requested, size):
@@ -307,7 +322,7 @@ class DB:
                 self.cancel(cid)
 
     def connect_group(self, cid, title):
-        """Вызывается после проверки прав владельца и бота в Telegram."""
+        """Вызывается после проверки доступа к публикациям в группе."""
         self.q(
             """INSERT INTO luciano_rooms VALUES(?,?,1,1) ON CONFLICT(cid)
                DO UPDATE SET consent=1,selected=1,title=excluded.title""",
@@ -457,6 +472,10 @@ class GroupDenied(Exception):
     """Telegram подтвердил отсутствие доступа к группе или к нужным типам постов."""
 
 
+class AdminCheckUnavailable(Failure):
+    """Не удалось подтвердить роль человека, когда бот — обычный участник."""
+
+
 def is_group_admin(admins, uid):
     return isinstance(admins, list) and any(
         isinstance(a, dict) and a.get("status") in ADMIN_ROLES
@@ -487,8 +506,16 @@ def check_send_rights(member, permissions, posts):
 
 
 def access_failure(error):
-    if error.code in (400, 403):
-        return "Нет доступа. Проверь ID группы и участие бота."
+    if isinstance(error, AdminCheckUnavailable):
+        return "Бот не администратор. Telegram не подтвердил роль владельца панели. Повтори проверку позже."
+    if error.code == 429:
+        return f"Telegram ограничил запросы. Повтори через {max(error.retry, 1)} сек."
+    if error.code == 403:
+        return "Telegram закрыл боту доступ к группе. Проверь, что бот остался в ней."
+    if error.code == 400 and "chat not found" in error.detail.lower():
+        return "Telegram не нашёл группу для этого бота. Проверь её ID и участие бота."
+    if error.code == 400:
+        return "Telegram отклонил запрос к группе. Проверь её ID и участие бота."
     return "Не удалось проверить права в Telegram. Повтори позже."
 
 
@@ -1012,16 +1039,51 @@ class Bot:
         if chat.get("type") not in ("group", "supergroup"):
             raise GroupDenied("Нужен ID группы или супергруппы.")
         member = await self.api("getChatMember", chat_id=cid, user_id=self.me["id"])
-        if not isinstance(member, dict):
+        if (
+            not isinstance(member, dict)
+            or not isinstance(member.get("user"), dict)
+            or member["user"].get("id") != self.me["id"]
+        ):
             raise Failure(0)
         check_send_rights(member, chat.get("permissions"), posts)
-        admins = await self.api("getChatAdministrators", chat_id=cid)
-        if not isinstance(admins, list) or not admins:
-            raise Failure(0)
-        if not is_group_admin(admins, self.owner):
-            raise GroupDenied("У тебя нет прав администратора этой группы.")
-        delay = 0 if member["status"] in ADMIN_ROLES else chat.get("slow_mode_delay", 0)
-        return chat.get("title") or str(cid), delay
+        title = chat.get("title") or str(cid)
+        # Назначение самого бота администратором уже подтверждает доступ.
+        # ADMIN_ID управляет личной панелью и может отличаться от админа группы.
+        if member["status"] in ADMIN_ROLES:
+            return title, 0
+        # Если у бота только право писать, требуется администратор группы в панели.
+        await self.verify_group_manager(cid)
+        return title, chat.get("slow_mode_delay", 0)
+
+    async def verify_group_manager(self, cid):
+        try:
+            admins = await self.api("getChatAdministrators", chat_id=cid)
+        except Failure as error:
+            if error.code not in (400, 403):
+                raise
+            admins = None
+        if is_group_admin(admins, self.owner):
+            return
+        # Отсутствие ID в списке само по себе не доказывает отсутствие прав.
+        try:
+            owner = await self.api("getChatMember", chat_id=cid, user_id=self.owner)
+        except Failure as error:
+            if error.code in (400, 403):
+                raise AdminCheckUnavailable(0) from error
+            raise
+        if is_group_admin([owner], self.owner):
+            return
+        if (
+            not isinstance(owner, dict)
+            or not isinstance(owner.get("user"), dict)
+            or owner["user"].get("id") != self.owner
+            or owner.get("status") not in ("member", "restricted", "left", "kicked")
+        ):
+            raise AdminCheckUnavailable(0)
+        raise GroupDenied(
+            f"Telegram не подтвердил роль администратора ни для @{self.me['username']}, "
+            f"ни для аккаунта {self.owner}. Проверь, какой бот добавлен в группу."
+        )
 
     async def diagnostics(self, check=False, group_page=None):
         t = time.monotonic()
@@ -1155,52 +1217,57 @@ class Bot:
             [[button("Восстановить", "apply:" + nonce)], BACK],
         )
 
-    async def add_chat(self, raw, mid=None, remaining=None):
-        self.form = self.clock = None
-        back = [button("‹  Чаты", "rooms:0")]
-        if remaining is None:
-            ids = list(dict.fromkeys(x for x in re.split(r"[\s,;]+", raw.strip()) if x))
-            if not ids or not all(GROUP_ID.fullmatch(x) and -int(x) < 2**52 for x in ids):
-                self.form = ("chatid",)
-                return await self.tell(
-                    "Пришли отрицательный ID группы, например -1001234567890.",
-                    [back], mid=mid,
-                )
-            raw, remaining = ids[0], ids[1:]
-        cid = int(raw)
-        rows = []
-        if remaining:
-            nonce = secrets.token_hex(8)
-            self.form = ("nextchat", now() + 300, nonce, remaining)
-            rows.append([button(f"Подключить следующую · ещё {len(remaining)}", "nextchat:" + nonce)])
-        rows += [[button("＋  Ввести другой ID", "addchat")], back]
-        posts = self.db.posts()
+    async def connect_one(self, cid, posts):
         try:
             title, _ = await self.group_access(cid, posts)
         except GroupDenied as error:
             self.db.consent(cid, "", False)
-            return await self.tell(f"Нет доступа к группе {cid}.\n{error}", rows, mid=mid)
+            return False, f"✗  {cid}\n{error}"
         except Failure as error:
             if error.code in (400, 403):
                 self.db.consent(cid, "", False)
-            return await self.tell(f"ID {cid}\n{access_failure(error)}", rows, mid=mid)
+            return False, f"⚠  {cid}\n{access_failure(error)}"
 
         previous = self.db.room(cid)
         self.db.connect_group(cid, title)
         label = "Группа уже подключена" if previous and previous["selected"] else "Группа подключена"
-        due = self.db.settings()["due"]
-        if len(posts) < 4:
-            state = f"Заполнено постов · {len(posts)}/4. Для рассылки нужны все четыре."
-            rows.insert(0, [button("Заполнить посты", "posts")])
-        elif due:
-            state = f"Следующая рассылка · {stamp(due)} по Алматы."
-        else:
-            state = "Рассылка на паузе. Запуск действует для всех выбранных групп."
-            rows.insert(0, [button("Запустить рассылку", "start")])
-        return await self.tell(
-            f"✓  {label}\n\n{title}\nID  {cid}\n\n{state}",
-            rows, mid=mid,
-        )
+        return True, f"✓  {label}\n{title[:80]}\nID  {cid}"
+
+    async def add_chat(self, raw, mid=None):
+        return await self.connect_ids(group_ids(raw), mid)
+
+    async def connect_ids(self, ids, mid=None):
+        self.form = self.clock = None
+        back = [button("‹  Чаты", "rooms:0")]
+        if not ids:
+            self.form = ("chatid",)
+            return await self.tell(
+                "Пришли отрицательный ID группы, например -1001234567890. Можно несколько, по одному на строку.",
+                [back], mid=mid,
+            )
+        # Для коротких списков сразу выдаём результат по каждому ID.
+        # Длинные списки проверяем страницами, не создавая неограниченное число запросов.
+        current, pending = ids[:ROOM_PAGE], ids[ROOM_PAGE:]
+        posts = self.db.posts()
+        results = await asyncio.gather(*(self.connect_one(cid, posts) for cid in current))
+        rows = []
+        if pending:
+            nonce = secrets.token_hex(8)
+            self.form = ("nextchat", now() + 300, nonce, pending)
+            rows.append([button(f"Проверить дальше · осталось {len(pending)}", "nextchat:" + nonce)])
+        lines = [result for _, result in results]
+        if any(ok for ok, _ in results):
+            due = self.db.settings()["due"]
+            if len(posts) < 4:
+                lines.append(f"Заполнено постов · {len(posts)}/4. Для рассылки нужны все четыре.")
+                rows.append([button("Заполнить посты", "posts")])
+            elif due:
+                lines.append(f"Следующая рассылка · {stamp(due)} по Алматы.")
+            else:
+                lines.append("Рассылка на паузе. Запуск действует для всех выбранных групп.")
+                rows.append([button("Запустить рассылку", "start")])
+        lines.append("Другие ID можно прислать сразу в этот чат.")
+        return await self.tell("\n\n".join(lines), rows + [back], mid=mid)
 
     async def group(self, msg, cmd):
         if cmd not in ("/disable", "/status"):
@@ -1344,7 +1411,7 @@ class Bot:
             text += "✓  Группа выбрана для рассылки. Нажми на название, чтобы изменить выбор."
         else:
             text += "Совпадений нет." if search else "Пока нет подключённых групп."
-        text += "\n\nПришли ID группы сюда. Я проверю твои права администратора и свои права на отправку постов."
+        text += "\n\nПришли ID групп сюда, по одному на строку. Я подключу группы, в которых есть права на публикацию."
         rows = [[button("＋  Добавить по ID", "addchat"), button("🔎  Найти", "findroom")]]
         rows += [
             [
@@ -1477,8 +1544,8 @@ class Bot:
                 n, with_keyboard(post, (keyboard(post) if append else []) + new)
             )
         if not self.form or self.form[0] in ("filtered", "nextchat", "go"):
-            if GROUP_ID.fullmatch(text) and not msg.get("forward_origin"):
-                return await self.add_chat(text)
+            if not msg.get("forward_origin") and (ids := group_ids(text)):
+                return await self.connect_ids(ids)
         if not self.form or self.form[0] != "input":
             return await self.tell("Для подключения группы пришли её ID, например -1001234567890. Для поста выбери позицию в «Постах».")
         n = self.form[1]
@@ -1520,7 +1587,7 @@ class Bot:
             ):
                 return await self.tell("Список устарел. Открой /addchat снова.")
             pending = old[-1]
-            return await self.add_chat(pending[0], mid, remaining=pending[1:])
+            return await self.connect_ids(pending, mid)
         if action in ("addok", "recheck"):
             return await self.tell("Эта кнопка устарела. Просто пришли ID группы в личку.")
         if key.startswith(("save:", "go:", "apply:")) and (
@@ -1665,9 +1732,9 @@ class Bot:
             self.form = ("chatid",)
             text = (
                 BRAND
-                + "   /   Добавить по ID\n\nДобавь бота в группу, где ты администратор. Пришли её ID, например -1001234567890."
-                "\n\nЕсли есть права на все посты, группа подключится сразу. Можно прислать список по одному ID на строку. "
-                "Для перехода к следующей группе нажми кнопку под результатом."
+                + "   /   Добавить по ID\n\nПришли ID групп, по одному на строку. Например, -1001234567890."
+                f"\n\nЕсли @{self.me['username']} уже администратор, группа подключится сразу. "
+                "Если бот обычный участник, нужны твои права администратора и право бота публиковать посты."
             )
             rows = [[button("‹  Чаты", "rooms:0")]]
         elif key == "findroom":
@@ -1737,7 +1804,7 @@ class Bot:
         elif key == "help":
             text = (
                 BRAND + "   /   Как начать\n\n1. В /posts заполни четыре позиции и сохрани каждый пост.\n"
-                "2. Добавь бота в свою группу и пришли её ID в личку. Нужны твои права администратора и доступ бота к отправке постов.\n"
+                "2. Пришли в личку ID группы, где бот администратор. Если администратор только ты, у бота должно быть право отправлять все посты.\n"
                 "3. Проверь «Предпросмотр». Если рассылка на паузе, нажми «Запустить рассылку» и подтверди список.\n\n"
                 "Публикации в 00, 02, 04 … 22 по Алматы. /pause ставит всё на паузу. "
                 "Отключить одну группу можно в ней через /disable.\n\n"
